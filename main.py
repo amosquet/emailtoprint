@@ -72,6 +72,18 @@ except ValueError:
     PAGE_LIMIT = 5
 PRINTER_NAME = os.getenv('PRINTER_NAME', '')
 
+VALID_PRINT_SIDES = {'two-sided-long-edge', 'two-sided-short-edge', 'one-sided', 'none'}
+_raw_print_sides = os.getenv('PRINT_SIDES', 'two-sided-long-edge').strip().lower()
+if _raw_print_sides in ('', 'auto'):
+    PRINT_SIDES = 'none'
+elif _raw_print_sides in VALID_PRINT_SIDES:
+    PRINT_SIDES = _raw_print_sides
+else:
+    logging.warning(f"Invalid PRINT_SIDES '{_raw_print_sides}'; defaulting to 'two-sided-long-edge'.")
+    PRINT_SIDES = 'two-sided-long-edge'
+
+REJECT_OFFLINE_PRINTER = os.getenv('REJECT_OFFLINE_PRINTER', 'true').strip().lower() not in ('0', 'false', 'no')
+
 DEFAULT_MAX_ATTACHMENT_SIZE = 6 * 1024 * 1024
 try:
     _max_att = int(os.getenv('MAX_ATTACHMENT_SIZE', str(DEFAULT_MAX_ATTACHMENT_SIZE)))
@@ -397,6 +409,73 @@ def get_cups_printer_status(printer_name: str = '') -> tuple[bool, str, str]:
     except Exception as e:
         return True, "", f"Could not query printer status: {e}"
 
+def is_printer_offline_alert(alert_msg: str) -> bool:
+    """
+    Returns True if a CUPS status alert indicates the printer is offline,
+    unplugged (common with USB printers), turned off, or unreachable.
+    """
+    if not alert_msg:
+        return False
+    lower = alert_msg.lower()
+    offline_keywords = (
+        "waiting for printer",
+        "unplugged",
+        "turned off",
+        "offline",
+        "not connected",
+        "printer is not responding",
+        "unable to locate printer",
+        "imprimante déconnectée",
+        "hors ligne",
+        "éteinte",
+    )
+    return any(kw in lower for kw in offline_keywords)
+
+def list_cups_printers() -> str:
+    """
+    Queries CUPS (`lpstat -p`, `lpstat -d`, `lpstat -v`) and formats a
+    human-readable summary of configured printers, including USB device URIs.
+    """
+    statuses = get_cups_printer_statuses('')
+    default_printer = ""
+    try:
+        res_d = subprocess.run(['lpstat', '-d'], capture_output=True, text=True, check=False, timeout=15)
+        m = re.search(r':\s*(\S+)', res_d.stdout.strip())
+        if m:
+            default_printer = m.group(1)
+    except Exception as e:
+        logging.warning(f"Could not query default printer: {e}")
+
+    device_uris: dict[str, str] = {}
+    try:
+        res_v = subprocess.run(['lpstat', '-v'], capture_output=True, text=True, check=False, timeout=15)
+        for line in res_v.stdout.splitlines():
+            m = re.match(r'^device for\s+([^:]+):\s*(.+)$', line.strip(), re.IGNORECASE)
+            if not m:
+                m = re.match(r'^matériel pour\s+([^:]+):\s*(.+)$', line.strip(), re.IGNORECASE)
+            if m:
+                device_uris[m.group(1).strip()] = m.group(2).strip()
+    except Exception as e:
+        logging.warning(f"Could not query printer device URIs: {e}")
+
+    all_names = sorted(set(statuses.keys()) | set(device_uris.keys()))
+    if not all_names:
+        return "No CUPS printers found."
+
+    lines = []
+    for name in all_names:
+        is_enabled, status_line, alert_msg = statuses.get(name, (True, "", ""))
+        state = "enabled" if is_enabled else "disabled"
+        marker = " (default)" if name == default_printer else ""
+        uri = device_uris.get(name, "unknown URI")
+        entry = f"- {name}{marker} [{state}] -> {uri}"
+        if alert_msg:
+            entry += f"\n  Alert: {alert_msg}"
+        elif not is_enabled and status_line:
+            entry += f"\n  Status: {status_line}"
+        lines.append(entry)
+    return "\n".join(lines)
+
 def print_file(filepath, filename, paper_size='letter'):
     # Pre-flight: Validate file content and magic bytes
     valid, err_msg = validate_file_content(filepath, filename)
@@ -418,9 +497,10 @@ def print_file(filepath, filename, paper_size='letter'):
         cmd = ['lp']
         if PRINTER_NAME:
             cmd.extend(['-d', PRINTER_NAME])
+        cmd.extend(['-o', f'media={media_name}'])
+        if PRINT_SIDES != 'none':
+            cmd.extend(['-o', f'sides={PRINT_SIDES}'])
         cmd.extend([
-            '-o', f'media={media_name}',
-            '-o', 'sides=two-sided-long-edge',
             '-o', f'page-ranges=1-{PAGE_LIMIT}',
             print_path
         ])
@@ -433,6 +513,13 @@ def print_file(filepath, filename, paper_size='letter'):
             else:
                 pre_status_map = get_cups_printer_statuses('')
                 is_enabled, status_line, pre_alert = next(iter(pre_status_map.values()), (True, "", ""))
+            status_known = bool(PRINTER_NAME) or (pre_status_map is not None and len(pre_status_map) == 1)
+            if status_known and (not is_enabled or is_printer_offline_alert(pre_alert)):
+                detail = pre_alert or status_line
+                if REJECT_OFFLINE_PRINTER:
+                    err_offline = f"Printer '{PRINTER_NAME or 'default'}' is disabled or offline: {detail}"
+                    logging.error(err_offline)
+                    return False, err_offline
             if not is_enabled:
                 logging.warning(f"Printer '{PRINTER_NAME or 'default'}' is currently disabled in CUPS: {status_line}")
             if pre_alert:
@@ -498,6 +585,20 @@ def print_file(filepath, filename, paper_size='letter'):
                             logging.warning(
                                 f"Ignoring pre-existing CUPS alert unrelated to {filename} ({job_id}): {post_alert}"
                             )
+
+                    if (
+                        REJECT_OFFLINE_PRINTER
+                        and is_printer_offline_alert(post_alert)
+                        and post_alert.strip().lower() != pre_alert.strip().lower()
+                    ):
+                        err_offline = f"Printer '{dest}' is offline/unplugged ({job_id}): {post_alert}"
+                        logging.error(err_offline)
+                        try:
+                            subprocess.run(['cancel', job_id], capture_output=True, check=False, timeout=15)
+                            logging.info(f"Cancelled offline/unplugged job {job_id} from queue.")
+                        except Exception as cancel_err:
+                            logging.warning(f"Failed to cancel job {job_id}: {cancel_err}")
+                        return False, err_offline
 
                     if "media-empty" in post_alert.lower():
                         logging.warning(f"Printer '{dest}' reports paper tray empty ({post_alert}). Job {job_id} is waiting for paper.")
@@ -1080,9 +1181,12 @@ def main():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Email to Print Server")
     parser.add_argument('--test-print', type=str, help="Path to a file to test printing directly")
+    parser.add_argument('--list-printers', action='store_true', help="List configured CUPS printers and exit")
     args = parser.parse_args()
 
-    if args.test_print:
+    if args.list_printers:
+        print(list_cups_printers())
+    elif args.test_print:
         if os.path.exists(args.test_print):
             filename = os.path.basename(args.test_print)
             if not is_allowed_file(filename):

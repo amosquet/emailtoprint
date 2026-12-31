@@ -63,6 +63,10 @@ A Python service that monitors an IMAP email inbox and automatically prints any 
    # Print Configuration
    PAGE_LIMIT=5
    PRINTER_NAME=bigboi
+   # Duplex mode: two-sided-long-edge, two-sided-short-edge, one-sided, or none
+   # PRINT_SIDES=two-sided-long-edge
+   # Reject jobs when CUPS reports the printer is disabled/unplugged/offline (default: true)
+   # REJECT_OFFLINE_PRINTER=true
    ```
 
    _Note: PocketBase is completely optional. If omitted, the service will run in IMAP-only mode._
@@ -106,11 +110,26 @@ To start the server manually:
 uv run python main.py
 ```
 
+To list configured CUPS printers (including USB device URIs and current status):
+
+```bash
+uv run python main.py --list-printers
+```
+
 To test printing a specific file directly:
 
 ```bash
 uv run python main.py --test-print /path/to/test_document.pdf
 ```
+
+### USB Printer Notes
+
+- Any USB printer configured in CUPS works out of the box—run `--list-printers` to copy its queue name into `PRINTER_NAME`.
+- For simplex (single-sided) or specialty USB printers that reject duplex flags, set `PRINT_SIDES=one-sided` or `PRINT_SIDES=none`.
+- **Linux tip:** Set the CUPS error policy to retry instead of pausing the queue after brief USB sleep/disconnects:
+  ```bash
+  lpadmin -p <printer_name> -o printer-error-policy=retry-job
+  ```
 
 ## Monitoring with Uptime Kuma
 
