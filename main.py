@@ -74,7 +74,9 @@ PRINTER_NAME = os.getenv('PRINTER_NAME', '')
 
 VALID_PRINT_SIDES = {'two-sided-long-edge', 'two-sided-short-edge', 'one-sided', 'none'}
 _raw_print_sides = os.getenv('PRINT_SIDES', 'two-sided-long-edge').strip().lower()
-if _raw_print_sides in ('', 'auto'):
+if not _raw_print_sides:
+    PRINT_SIDES = 'two-sided-long-edge'
+elif _raw_print_sides == 'auto':
     PRINT_SIDES = 'none'
 elif _raw_print_sides in VALID_PRINT_SIDES:
     PRINT_SIDES = _raw_print_sides
@@ -82,7 +84,9 @@ else:
     logging.warning(f"Invalid PRINT_SIDES '{_raw_print_sides}'; defaulting to 'two-sided-long-edge'.")
     PRINT_SIDES = 'two-sided-long-edge'
 
-REJECT_OFFLINE_PRINTER = os.getenv('REJECT_OFFLINE_PRINTER', 'true').strip().lower() not in ('0', 'false', 'no')
+REJECT_OFFLINE_PRINTER = os.getenv('REJECT_OFFLINE_PRINTER', 'true').strip().lower() not in (
+    '0', 'false', 'no', 'off', 'disabled'
+)
 
 DEFAULT_MAX_ATTACHMENT_SIZE = 6 * 1024 * 1024
 try:
@@ -350,7 +354,7 @@ def _parse_cups_printer_statuses(output: str) -> dict[str, tuple[bool, str, str]
     def _flush():
         if current_name and current_status:
             alert_msg = " | ".join(current_alerts)
-            is_disabled = "disabled since" in current_status.lower() or "désactivée" in current_status.lower()
+            is_disabled = bool(re.search(r'\b(disabled|désactivée|deaktiviert)\b', current_status, re.IGNORECASE))
             statuses[current_name] = (not is_disabled, current_status, alert_msg)
 
     for raw_line in output.splitlines():
@@ -431,28 +435,42 @@ def is_printer_offline_alert(alert_msg: str) -> bool:
     )
     return any(kw in lower for kw in offline_keywords)
 
+def get_default_cups_printer() -> str:
+    """
+    Queries `lpstat -d` and returns the system default CUPS destination name, or ''.
+    """
+    try:
+        res_d = subprocess.run(['lpstat', '-d'], capture_output=True, text=True, check=False, timeout=15)
+        m = re.search(
+            r'(?:default destination|destination par défaut(?:\s+du système)?|systemstandardziel)\s*:\s*(\S+)',
+            res_d.stdout.strip(),
+            re.IGNORECASE,
+        )
+        return m.group(1) if m else ""
+    except Exception as e:
+        logging.warning(f"Could not query default printer: {e}")
+        return ""
+
 def list_cups_printers() -> str:
     """
     Queries CUPS (`lpstat -p`, `lpstat -d`, `lpstat -v`) and formats a
     human-readable summary of configured printers, including USB device URIs.
     """
+    if shutil.which('lpstat') is None:
+        return "CUPS 'lpstat' command not found. Is CUPS installed?"
+
     statuses = get_cups_printer_statuses('')
-    default_printer = ""
-    try:
-        res_d = subprocess.run(['lpstat', '-d'], capture_output=True, text=True, check=False, timeout=15)
-        m = re.search(r':\s*(\S+)', res_d.stdout.strip())
-        if m:
-            default_printer = m.group(1)
-    except Exception as e:
-        logging.warning(f"Could not query default printer: {e}")
+    default_printer = get_default_cups_printer()
 
     device_uris: dict[str, str] = {}
     try:
         res_v = subprocess.run(['lpstat', '-v'], capture_output=True, text=True, check=False, timeout=15)
         for line in res_v.stdout.splitlines():
-            m = re.match(r'^device for\s+([^:]+):\s*(.+)$', line.strip(), re.IGNORECASE)
-            if not m:
-                m = re.match(r'^matériel pour\s+([^:]+):\s*(.+)$', line.strip(), re.IGNORECASE)
+            m = re.match(
+                r'^(?:device for|matériel pour|périphérique pour|gerät für)\s+([^:]+?)\s*:\s*(.+)$',
+                line.strip(),
+                re.IGNORECASE,
+            )
             if m:
                 device_uris[m.group(1).strip()] = m.group(2).strip()
     except Exception as e:
@@ -508,22 +526,34 @@ def print_file(filepath, filename, paper_size='letter'):
         with _print_lock:
             # Pre-flight: Check printer status
             pre_status_map = None
+            target_printer = PRINTER_NAME
+            status_known = False
+            is_enabled, status_line, pre_alert = True, "", ""
             if PRINTER_NAME:
                 is_enabled, status_line, pre_alert = get_cups_printer_status(PRINTER_NAME)
+                status_known = True
             else:
                 pre_status_map = get_cups_printer_statuses('')
-                is_enabled, status_line, pre_alert = next(iter(pre_status_map.values()), (True, "", ""))
-            status_known = bool(PRINTER_NAME) or (pre_status_map is not None and len(pre_status_map) == 1)
+                if len(pre_status_map) == 1:
+                    target_printer, (is_enabled, status_line, pre_alert) = next(iter(pre_status_map.items()))
+                    status_known = True
+                elif len(pre_status_map) > 1:
+                    default_dest = get_default_cups_printer()
+                    if default_dest and default_dest in pre_status_map:
+                        target_printer = default_dest
+                        is_enabled, status_line, pre_alert = pre_status_map[default_dest]
+                        status_known = True
+            target_label = target_printer or 'default'
             if status_known and (not is_enabled or is_printer_offline_alert(pre_alert)):
                 detail = pre_alert or status_line
                 if REJECT_OFFLINE_PRINTER:
-                    err_offline = f"Printer '{PRINTER_NAME or 'default'}' is disabled or offline: {detail}"
+                    err_offline = f"Printer '{target_label}' is disabled or offline: {detail}"
                     logging.error(err_offline)
                     return False, err_offline
-            if not is_enabled:
-                logging.warning(f"Printer '{PRINTER_NAME or 'default'}' is currently disabled in CUPS: {status_line}")
-            if pre_alert:
-                logging.warning(f"Printer '{PRINTER_NAME or 'default'}' status alert before printing: {pre_alert}")
+            if status_known and not is_enabled:
+                logging.warning(f"Printer '{target_label}' is currently disabled in CUPS: {status_line}")
+            if status_known and pre_alert:
+                logging.warning(f"Printer '{target_label}' status alert before printing: {pre_alert}")
 
             try:
                 logging.info(f"Printing {filename} on {media_name} (up to {PAGE_LIMIT} pages)...")
@@ -589,7 +619,7 @@ def print_file(filepath, filename, paper_size='letter'):
                     if (
                         REJECT_OFFLINE_PRINTER
                         and is_printer_offline_alert(post_alert)
-                        and post_alert.strip().lower() != pre_alert.strip().lower()
+                        and (not status_known or post_alert.strip().lower() != pre_alert.strip().lower())
                     ):
                         err_offline = f"Printer '{dest}' is offline/unplugged ({job_id}): {post_alert}"
                         logging.error(err_offline)
@@ -1180,8 +1210,9 @@ def main():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Email to Print Server")
-    parser.add_argument('--test-print', type=str, help="Path to a file to test printing directly")
-    parser.add_argument('--list-printers', action='store_true', help="List configured CUPS printers and exit")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument('--test-print', type=str, help="Path to a file to test printing directly")
+    mode_group.add_argument('--list-printers', action='store_true', help="List configured CUPS printers and exit")
     args = parser.parse_args()
 
     if args.list_printers:
