@@ -3,13 +3,17 @@ import email
 from email.policy import default
 import email.utils
 import subprocess
+import shutil
 import tempfile
 import time
 import logging
 import argparse
 import ssl
+import imaplib
 import re
 import signal
+from pathlib import Path
+from datetime import datetime, timezone
 
 import urllib.parse
 import urllib.request
@@ -68,10 +72,19 @@ except ValueError:
     PAGE_LIMIT = 5
 PRINTER_NAME = os.getenv('PRINTER_NAME', '')
 
+DEFAULT_MAX_ATTACHMENT_SIZE = 6 * 1024 * 1024
 try:
-    MAX_ATTACHMENT_SIZE = int(os.getenv('MAX_ATTACHMENT_SIZE', str(6 * 1024 * 1024)))
+    _max_att = int(os.getenv('MAX_ATTACHMENT_SIZE', str(DEFAULT_MAX_ATTACHMENT_SIZE)))
+    MAX_ATTACHMENT_SIZE = _max_att if _max_att > 0 else DEFAULT_MAX_ATTACHMENT_SIZE
 except ValueError:
-    MAX_ATTACHMENT_SIZE = 6 * 1024 * 1024
+    MAX_ATTACHMENT_SIZE = DEFAULT_MAX_ATTACHMENT_SIZE
+
+DEFAULT_MAX_EMAIL_SIZE = max(MAX_ATTACHMENT_SIZE * 4, 25 * 1024 * 1024)
+try:
+    _max_email = int(os.getenv('MAX_EMAIL_SIZE', str(DEFAULT_MAX_EMAIL_SIZE)))
+    MAX_EMAIL_SIZE = _max_email if _max_email > 0 else DEFAULT_MAX_EMAIL_SIZE
+except ValueError:
+    MAX_EMAIL_SIZE = DEFAULT_MAX_EMAIL_SIZE
 
 ALLOWED_EXTENSIONS_RAW = os.getenv('ALLOWED_EXTENSIONS', '.pdf,.jpg,.jpeg,.png,.txt,.doc,.docx')
 ALLOWED_EXTENSIONS = {
@@ -91,6 +104,15 @@ try:
 except ValueError:
     PB_POLL_INTERVAL = 30
 
+try:
+    PB_STALE_JOB_TIMEOUT = max(60, int(os.getenv('POCKETBASE_STALE_JOB_TIMEOUT', '300')))
+except ValueError:
+    PB_STALE_JOB_TIMEOUT = 300
+
+PB_DOWNLOAD_TIMEOUT = 60.0
+
+_print_lock = threading.Lock()
+_office_convert_semaphore = threading.Semaphore(2)
 _active_pb_jobs = set()
 _active_pb_jobs_lock = threading.Lock()
 
@@ -175,10 +197,7 @@ def start_heartbeat_worker(push_url, interval):
             send_heartbeat(push_url, status=status, msg=msg)
             elapsed = time.time() - start_ts
             sleep_time = max(1.0, float(interval) - elapsed)
-            for _ in range(int(sleep_time)):
-                if shutdown_event.is_set():
-                    break
-                time.sleep(1)
+            shutdown_event.wait(timeout=sleep_time)
 
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
@@ -228,6 +247,135 @@ def validate_file_content(filepath: str, filename: str) -> tuple[bool, str]:
 
     return True, ""
 
+def find_libreoffice_binary() -> str | None:
+    for candidate in ("soffice", "libreoffice"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    macos_fallback = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+    if os.path.isfile(macos_fallback) and os.access(macos_fallback, os.X_OK):
+        return macos_fallback
+    return None
+
+def convert_office_to_pdf(filepath: str, filename: str) -> tuple[bool, str, str | None]:
+    """
+    Converts a .doc/.docx file to PDF using LibreOffice in headless mode.
+    Returns: (success, pdf_path_or_error_msg, temp_dir_to_cleanup)
+    """
+    soffice_bin = find_libreoffice_binary()
+    if soffice_bin is None:
+        return False, f"Cannot print Office document '{filename}': LibreOffice (soffice) is not installed.", None
+
+    temp_dir = tempfile.mkdtemp(prefix="emailtoprint_office_")
+    try:
+        profile_dir = os.path.join(temp_dir, "profile")
+        out_dir = os.path.join(temp_dir, "out")
+        os.makedirs(profile_dir, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+
+        with _office_convert_semaphore:
+            res = subprocess.run(
+                [
+                    soffice_bin,
+                    "--headless",
+                    "--norestore",
+                    "--nolockcheck",
+                    f"-env:UserInstallation={Path(profile_dir).as_uri()}",
+                    "--convert-to", "pdf",
+                    "--outdir", out_dir,
+                    filepath,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+        if res.stderr and res.stderr.strip():
+            logging.debug(f"LibreOffice stderr for '{filename}': {res.stderr.strip()}")
+
+        expected_pdf = os.path.join(out_dir, f"{os.path.splitext(os.path.basename(filepath))[0]}.pdf")
+        pdf_path = expected_pdf if os.path.isfile(expected_pdf) else None
+        if pdf_path is None:
+            for entry in sorted(os.listdir(out_dir)):
+                candidate_path = os.path.join(out_dir, entry)
+                if entry.lower().endswith('.pdf') and os.path.isfile(candidate_path):
+                    pdf_path = candidate_path
+                    break
+
+        if pdf_path is None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return False, f"LibreOffice conversion for '{filename}' did not produce a PDF file.", None
+
+        valid, err_msg = validate_file_content(pdf_path, f"{os.path.splitext(filename)[0]}.pdf")
+        if not valid:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return False, f"Converted PDF for '{filename}' failed validation: {err_msg}", None
+
+        return True, pdf_path, temp_dir
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return False, f"LibreOffice conversion timed out for '{filename}'.", None
+    except subprocess.CalledProcessError as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        detail = (e.stderr or e.stdout or str(e)).strip()
+        return False, f"LibreOffice conversion failed for '{filename}': {detail}", None
+    except OSError as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return False, f"LibreOffice conversion error for '{filename}': {e}", None
+    except BaseException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+def _parse_cups_printer_statuses(output: str) -> dict[str, tuple[bool, str, str]]:
+    """
+    Parses `lpstat -p` output into a dict mapping printer name -> (is_enabled, status_line, alert_msg).
+    """
+    statuses: dict[str, tuple[bool, str, str]] = {}
+    current_name = ""
+    current_status = ""
+    current_alerts: list[str] = []
+
+    def _flush():
+        if current_name and current_status:
+            alert_msg = " | ".join(current_alerts)
+            is_disabled = "disabled since" in current_status.lower() or "désactivée" in current_status.lower()
+            statuses[current_name] = (not is_disabled, current_status, alert_msg)
+
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        lower = stripped.lower()
+        is_printer_header = (
+            not raw_line[0].isspace()
+            and (lower.startswith("printer ") or lower.startswith("imprimante "))
+        )
+        if is_printer_header:
+            _flush()
+            parts = stripped.split()
+            current_name = parts[1] if len(parts) >= 2 else stripped
+            current_status = stripped
+            current_alerts = []
+        elif current_status:
+            current_alerts.append(stripped)
+
+    _flush()
+    return statuses
+
+def get_cups_printer_statuses(printer_name: str = '') -> dict[str, tuple[bool, str, str]]:
+    """
+    Queries lpstat -p and returns a mapping of printer_name -> (is_enabled, status_line, alert_message).
+    """
+    cmd = ['lpstat', '-p']
+    if printer_name:
+        cmd.append(printer_name)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        return _parse_cups_printer_statuses(res.stdout)
+    except Exception as e:
+        logging.warning(f"Could not query printer status: {e}")
+        return {}
+
 def get_cups_printer_status(printer_name: str = '') -> tuple[bool, str, str]:
     """
     Queries lpstat -p for printer state.
@@ -237,19 +385,15 @@ def get_cups_printer_status(printer_name: str = '') -> tuple[bool, str, str]:
     if printer_name:
         cmd.append(printer_name)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        output = res.stdout.strip()
-        lines = [line.strip() for line in output.split('\n') if line.strip()]
-        if not lines:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        statuses = _parse_cups_printer_statuses(res.stdout)
+        if not statuses:
             return True, "", ""
-
-        status_line = lines[0]
-        alert_msg = ""
-        if len(lines) > 1:
-            alert_msg = " | ".join(lines[1:])
-
-        is_disabled = "disabled since" in status_line.lower() or "désactivée" in status_line.lower()
-        return not is_disabled, status_line, alert_msg
+        if printer_name:
+            if printer_name in statuses:
+                return statuses[printer_name]
+            return True, "", f"Printer '{printer_name}' not found in lpstat output"
+        return next(iter(statuses.values()))
     except Exception as e:
         return True, "", f"Could not query printer status: {e}"
 
@@ -260,77 +404,122 @@ def print_file(filepath, filename, paper_size='letter'):
         logging.error(f"Pre-print validation failed for {filename}: {err_msg}")
         return False, err_msg
 
-    # Pre-flight: Check printer status
-    is_enabled, status_line, alert_msg = get_cups_printer_status(PRINTER_NAME)
-    if not is_enabled:
-        logging.warning(f"Printer '{PRINTER_NAME or 'default'}' is currently disabled in CUPS: {status_line}")
-    if alert_msg:
-        logging.warning(f"Printer '{PRINTER_NAME or 'default'}' status alert before printing: {alert_msg}")
-
-    media_name = 'Legal' if str(paper_size).strip().lower() == 'legal' else 'Letter'
-    cmd = ['lp']
-    if PRINTER_NAME:
-        cmd.extend(['-d', PRINTER_NAME])
-    cmd.extend([
-        '-o', f'media={media_name}',
-        '-o', 'sides=two-sided-long-edge',
-        '-o', f'page-ranges=1-{PAGE_LIMIT}',
-        filepath
-    ])
+    print_path = filepath
+    converted_temp_dir = None
     try:
-        logging.info(f"Printing {filename} on {media_name} (up to {PAGE_LIMIT} pages)...")
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        out = result.stdout.strip()
-        logging.info(f"Print job queued successfully: {out}")
+        if os.path.splitext(filename)[1].lower() in ('.doc', '.docx'):
+            ok, conv_result, converted_temp_dir = convert_office_to_pdf(filepath, filename)
+            if not ok:
+                logging.error(conv_result)
+                return False, conv_result
+            print_path = conv_result
 
-        # Extract CUPS Job ID (e.g. "request id is HP_LaserJet_Flow_MFP_M630-38 (1 file(s))")
-        job_id = ""
-        m = re.search(r'request id is\s+([^\s]+)', out, re.IGNORECASE)
-        if m:
-            job_id = m.group(1)
-        else:
-            m = re.search(r'([A-Za-z0-9_.-]+-\d+)', out)
-            if m:
-                job_id = m.group(1)
+        media_name = 'Legal' if str(paper_size).strip().lower() == 'legal' else 'Letter'
+        cmd = ['lp']
+        if PRINTER_NAME:
+            cmd.extend(['-d', PRINTER_NAME])
+        cmd.extend([
+            '-o', f'media={media_name}',
+            '-o', 'sides=two-sided-long-edge',
+            '-o', f'page-ranges=1-{PAGE_LIMIT}',
+            print_path
+        ])
 
-        if job_id:
-            dest = PRINTER_NAME or job_id.rsplit('-', 1)[0]
-            # Give CUPS filter pipeline a brief window (2s) to attempt rendering
-            time.sleep(2)
+        with _print_lock:
+            # Pre-flight: Check printer status
+            pre_status_map = None
+            if PRINTER_NAME:
+                is_enabled, status_line, pre_alert = get_cups_printer_status(PRINTER_NAME)
+            else:
+                pre_status_map = get_cups_printer_statuses('')
+                is_enabled, status_line, pre_alert = next(iter(pre_status_map.values()), (True, "", ""))
+            if not is_enabled:
+                logging.warning(f"Printer '{PRINTER_NAME or 'default'}' is currently disabled in CUPS: {status_line}")
+            if pre_alert:
+                logging.warning(f"Printer '{PRINTER_NAME or 'default'}' status alert before printing: {pre_alert}")
 
-            _, _, post_alert = get_cups_printer_status(dest)
-            filter_error_keywords = [
-                "can’t open the file", "can't open the file",
-                "filter failed", "stopped with status",
-                "does not contain any pages", "unable to open"
-            ]
-            has_filter_error = any(kw in post_alert.lower() for kw in filter_error_keywords)
+            try:
+                logging.info(f"Printing {filename} on {media_name} (up to {PAGE_LIMIT} pages)...")
+                result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+                out = result.stdout.strip()
+                logging.info(f"Print job queued successfully: {out}")
 
-            if has_filter_error:
-                err_detail = f"CUPS filter failure detected for {filename} ({job_id}): {post_alert}"
-                logging.error(err_detail)
-                # Attempt to cancel the stalled failed job so it doesn't block the queue
-                try:
-                    subprocess.run(['cancel', job_id], capture_output=True, check=False)
-                    logging.info(f"Cancelled stalled failed job {job_id} from queue.")
-                except Exception as cancel_err:
-                    logging.warning(f"Failed to cancel job {job_id}: {cancel_err}")
-                return False, err_detail
+                # Extract CUPS Job ID (e.g. "request id is HP_LaserJet_Flow_MFP_M630-38 (1 file(s))")
+                job_id = ""
+                m = re.search(r'request id is\s+([^\s]+)', out, re.IGNORECASE)
+                if m:
+                    job_id = m.group(1)
+                else:
+                    m = re.search(r'([A-Za-z0-9_.-]+-\d+)', out)
+                    if m:
+                        job_id = m.group(1)
 
-            if "media-empty" in post_alert.lower():
-                logging.warning(f"Printer '{dest}' reports paper tray empty ({post_alert}). Job {job_id} is waiting for paper.")
-            elif post_alert:
-                logging.warning(f"Printer '{dest}' reported status alert for job {job_id}: {post_alert}")
+                if job_id:
+                    dest = PRINTER_NAME or job_id.rsplit('-', 1)[0]
+                    if pre_status_map is not None:
+                        pre_alert = pre_status_map.get(dest, (True, "", ""))[2]
+                    # Give CUPS filter pipeline a brief window (2s) to attempt rendering
+                    shutdown_event.wait(timeout=2.0)
 
-        return True, out
-    except subprocess.CalledProcessError as e:
-        err = e.stderr.strip() if e.stderr else str(e)
-        logging.error(f"Failed to print {filename}. Error: {err}")
-        return False, err
-    except FileNotFoundError:
-        err = "The 'lp' command was not found. Is CUPS installed?"
-        logging.error(err)
-        return False, err
+                    _, _, post_alert = get_cups_printer_status(dest)
+                    filter_error_keywords = [
+                        "can’t open the file", "can't open the file",
+                        "filter failed", "stopped with status",
+                        "does not contain any pages", "unable to open",
+                        "échec du filtre", "impossible d'ouvrir",
+                        "impossible d’ouvrir", "ne contient aucune page",
+                        "arrêté avec le statut",
+                    ]
+                    has_filter_error = any(kw in post_alert.lower() for kw in filter_error_keywords)
+
+                    if has_filter_error:
+                        post_lower = post_alert.strip().lower()
+                        pre_lower = pre_alert.strip().lower()
+                        m_num = re.search(r'-(\d+)$', job_id)
+                        spool_prefix = f"d{int(m_num.group(1)):05d}" if m_num else ""
+                        matches_job_id = bool(
+                            re.search(rf'(?<![A-Za-z0-9_.-]){re.escape(job_id.lower())}(?![0-9])', post_lower)
+                        )
+                        matches_spool = bool(
+                            spool_prefix and re.search(rf'\b{re.escape(spool_prefix)}(?:-|\b)', post_lower)
+                        )
+                        is_matching_alert = (post_lower != pre_lower) or matches_job_id or matches_spool
+                        if is_matching_alert:
+                            err_detail = f"CUPS filter failure detected for {filename} ({job_id}): {post_alert}"
+                            logging.error(err_detail)
+                            # Attempt to cancel the stalled failed job so it doesn't block the queue
+                            try:
+                                subprocess.run(['cancel', job_id], capture_output=True, check=False, timeout=15)
+                                logging.info(f"Cancelled stalled failed job {job_id} from queue.")
+                            except Exception as cancel_err:
+                                logging.warning(f"Failed to cancel job {job_id}: {cancel_err}")
+                            return False, err_detail
+                        else:
+                            logging.warning(
+                                f"Ignoring pre-existing CUPS alert unrelated to {filename} ({job_id}): {post_alert}"
+                            )
+
+                    if "media-empty" in post_alert.lower():
+                        logging.warning(f"Printer '{dest}' reports paper tray empty ({post_alert}). Job {job_id} is waiting for paper.")
+                    elif post_alert and not has_filter_error:
+                        logging.warning(f"Printer '{dest}' reported status alert for job {job_id}: {post_alert}")
+
+                return True, out
+            except subprocess.TimeoutExpired:
+                err = f"Timed out submitting print job for {filename} to CUPS."
+                logging.error(err)
+                return False, err
+            except subprocess.CalledProcessError as e:
+                err = e.stderr.strip() if e.stderr else str(e)
+                logging.error(f"Failed to print {filename}. Error: {err}")
+                return False, err
+            except FileNotFoundError:
+                err = "The 'lp' command was not found. Is CUPS installed?"
+                logging.error(err)
+                return False, err
+    finally:
+        if converted_temp_dir:
+            shutil.rmtree(converted_temp_dir, ignore_errors=True)
 
 def process_pocketbase_record(pb: "PocketBase", record):
     rec_id = getattr(record, 'id', '') or (record.get('id') if isinstance(record, dict) else '')
@@ -394,22 +583,51 @@ def process_pocketbase_record(pb: "PocketBase", record):
 
         file_url = pb.files.get_url(record, file_field, query_params=query_params)
 
+        reject_msg = None
+        download_deadline = time.monotonic() + PB_DOWNLOAD_TIMEOUT
         with httpx.Client(timeout=30.0) as client:
-            resp = client.get(file_url, headers=headers)
-            resp.raise_for_status()
-            file_bytes = resp.content
+            with client.stream("GET", file_url, headers=headers) as resp:
+                resp.raise_for_status()
+                content_length = resp.headers.get("content-length")
+                if content_length is not None:
+                    try:
+                        declared_size = int(content_length)
+                        if declared_size > MAX_ATTACHMENT_SIZE:
+                            reject_msg = (
+                                f"Rejected PocketBase print job {rec_id}: file size ({declared_size} bytes) "
+                                f"exceeds limit of {MAX_ATTACHMENT_SIZE} bytes."
+                            )
+                    except ValueError:
+                        pass
+                if reject_msg is None:
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if time.monotonic() > download_deadline:
+                            reject_msg = (
+                                f"Rejected PocketBase print job {rec_id}: download exceeded "
+                                f"{int(PB_DOWNLOAD_TIMEOUT)}s deadline."
+                            )
+                            break
+                        if len(buf) + len(chunk) > MAX_ATTACHMENT_SIZE:
+                            reject_msg = (
+                                f"Rejected PocketBase print job {rec_id}: file size "
+                                f"exceeds limit of {MAX_ATTACHMENT_SIZE} bytes."
+                            )
+                            break
+                        buf.extend(chunk)
+                    if reject_msg is None:
+                        file_bytes = bytes(buf)
 
-        if len(file_bytes) > MAX_ATTACHMENT_SIZE:
-            err_msg = f"Rejected PocketBase print job {rec_id}: file size ({len(file_bytes)} bytes) exceeds limit of {MAX_ATTACHMENT_SIZE} bytes."
-            logging.warning(err_msg)
+        if reject_msg is not None:
+            logging.warning(reject_msg)
             try:
-                pb.collection('print_jobs').update(rec_id, {'status': 'failed', 'error_message': err_msg})
+                pb.collection('print_jobs').update(rec_id, {'status': 'failed', 'error_message': reject_msg})
             except Exception:
                 pass
             return
 
         # If file has .pdf extension but lacks %PDF- header, check if it is plain text
-        if filename.lower().endswith('.pdf') and not file_bytes.startswith(b'%PDF-'):
+        if filename.lower().endswith('.pdf') and b'%PDF-' not in file_bytes[:1024]:
             try:
                 file_bytes.decode('utf-8')
                 new_filename = os.path.splitext(filename)[0] + '.txt'
@@ -452,6 +670,72 @@ def process_pocketbase_record(pb: "PocketBase", record):
             except OSError as e:
                 logging.warning(f"Failed to remove temp file {temp_filepath}: {e}")
 
+def _is_pb_auth_error(exc: Exception) -> bool:
+    if getattr(exc, 'status', None) in (401, 403):
+        return True
+    resp = getattr(exc, 'response', None)
+    return getattr(resp, 'status_code', None) in (401, 403)
+
+def recover_stale_printing_jobs(pb, stale_timeout: int = PB_STALE_JOB_TIMEOUT, on_startup: bool = False) -> bool:
+    """
+    Finds PocketBase jobs stuck in 'printing' status that are not actively running
+    in this process and marks them as 'failed' so they don't stay orphaned.
+    Assumes a single service instance per PocketBase queue.
+    Returns True if the query completed successfully, False otherwise.
+    """
+    try:
+        printing_jobs = pb.collection("print_jobs").get_full_list(
+            query_params={"filter": 'status = "printing"'}
+        )
+        now = datetime.now(timezone.utc)
+        for record in printing_jobs:
+            rec_id = getattr(record, 'id', '') or (record.get('id') if isinstance(record, dict) else '')
+            if not rec_id:
+                continue
+
+            with _active_pb_jobs_lock:
+                if rec_id in _active_pb_jobs:
+                    continue
+
+            updated_raw = getattr(record, 'updated', '') or (record.get('updated') if isinstance(record, dict) else '')
+            is_stale = on_startup
+            if not is_stale and updated_raw:
+                try:
+                    if isinstance(updated_raw, datetime):
+                        updated_dt = updated_raw
+                    else:
+                        updated_dt = datetime.fromisoformat(
+                            str(updated_raw).strip().replace(' ', 'T').replace('Z', '+00:00')
+                        )
+                    if updated_dt.tzinfo is None:
+                        updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+                    if (now - updated_dt).total_seconds() >= stale_timeout:
+                        is_stale = True
+                except ValueError as parse_err:
+                    logging.warning(f"Could not parse 'updated' timestamp '{updated_raw}' for job {rec_id}: {parse_err}")
+
+            if is_stale:
+                logging.warning(f"Recovering stale PocketBase print job {rec_id} stuck in 'printing' status.")
+                try:
+                    pb.collection("print_jobs").update(
+                        rec_id,
+                        {
+                            'status': 'failed',
+                            'error_message': 'Job interrupted: service restarted or timed out while printing. Please resubmit if it did not print.',
+                        },
+                    )
+                except Exception as upd_err:
+                    logging.warning(f"Failed to mark stale PocketBase job {rec_id} as failed: {upd_err}")
+        return True
+    except Exception as e:
+        logging.warning(f"Could not check for stale PocketBase printing jobs: {e}")
+        if _is_pb_auth_error(e):
+            try:
+                pb.auth_store.clear()
+            except Exception:
+                pass
+        return False
+
 def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: int = 30):
     if not HAS_POCKETBASE:
         logging.warning("pocketbase / httpx packages are not installed. Skipping PocketBase realtime worker.")
@@ -467,6 +751,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
 
         pb = None
         consecutive_errors = 0
+        startup_recovery_done = False
 
         while not shutdown_event.is_set():
             try:
@@ -483,6 +768,13 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
                     pb.collection("users").auth_with_password(user, password)
                     logging.info("PocketBase authentication successful.")
 
+                if not startup_recovery_done:
+                    if recover_stale_printing_jobs(pb, PB_STALE_JOB_TIMEOUT, on_startup=True):
+                        startup_recovery_done = True
+                    elif not getattr(pb.auth_store, 'is_valid', False):
+                        logging.warning("PocketBase auth invalidated during startup recovery, re-authenticating...")
+                        continue
+
                 def _process_pending_jobs():
                     try:
                         queued_jobs = pb.collection("print_jobs").get_full_list(
@@ -496,7 +788,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
                                 process_pocketbase_record(pb, job)
                     except Exception as e:
                         logging.warning(f"Could not fetch queued PocketBase jobs: {e}")
-                        if getattr(e, 'status', None) in (401, 403) or "401" in str(e) or "403" in str(e):
+                        if _is_pb_auth_error(e):
                             try:
                                 pb.auth_store.clear()
                             except Exception:
@@ -533,7 +825,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
 
                 # Liveness check loop (check every 2 seconds for responsive reconnect)
                 while not shutdown_event.is_set():
-                    time.sleep(2)
+                    shutdown_event.wait(timeout=2.0)
 
                     if shutdown_event.is_set():
                         break
@@ -552,6 +844,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
 
                     # 3. Fallback poll to catch any missed queued jobs
                     if poll_interval > 0 and (time.time() - last_poll_time >= poll_interval):
+                        recover_stale_printing_jobs(pb, PB_STALE_JOB_TIMEOUT, on_startup=False)
                         _process_pending_jobs()
                         last_poll_time = time.time()
 
@@ -560,7 +853,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
                     break
 
                 consecutive_errors += 1
-                is_auth_error = getattr(e, 'status', None) in (401, 403) or "401" in str(e) or "403" in str(e)
+                is_auth_error = _is_pb_auth_error(e)
 
                 # Reset auth store on auth errors so next loop attempts fresh auth_with_password
                 if is_auth_error and pb:
@@ -583,10 +876,7 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
                 else:
                     logging.warning(f"PocketBase realtime worker error: {e}. Reconnecting in 10s (attempt {consecutive_errors})...")
 
-                for _ in range(10):
-                    if shutdown_event.is_set():
-                        break
-                    time.sleep(1)
+                shutdown_event.wait(timeout=10.0)
 
         # Service shutdown cleanup
         if pb and getattr(pb.realtime, 'event_source', None):
@@ -606,63 +896,103 @@ def start_pocketbase_worker(url: str, user: str, password: str, poll_interval: i
 def process_messages(server, uids):
     if not uids:
         return
-    
+
     logging.info(f"Processing {len(uids)} new message(s).")
-    fetch_data = server.fetch(uids, ['RFC822'])
-    
-    for uid, data in fetch_data.items():
+    size_data = server.fetch(uids, ['RFC822.SIZE'])
+
+    for uid in uids:
         if shutdown_event.is_set():
             break
-        if b'RFC822' not in data:
-            continue
-            
-        msg = email.message_from_bytes(data[b'RFC822'], policy=default)
-        subject = msg.get('Subject', '<No Subject>')
-        sender = msg.get('From', '<Unknown Sender>')
-        logging.info(f"Reading message from '{sender}': {subject}")
 
-        if not is_sender_allowed(sender):
-            logging.warning(f"Ignoring email from unauthorized sender: {sender} (Subject: {subject})")
-            continue
-        
-        has_attachments = False
-        for part in msg.iter_attachments():
-            if shutdown_event.is_set():
-                break
-            filename = part.get_filename()
-            if filename:
-                if not is_allowed_file(filename):
-                    logging.warning(f"Skipping attachment '{filename}': file extension not allowed.")
-                    continue
+        raw_msg = None
+        try:
+            msg_size = size_data.get(uid, {}).get(b'RFC822.SIZE')
+            if isinstance(msg_size, int) and msg_size > MAX_EMAIL_SIZE:
+                logging.warning(
+                    f"Skipping email UID {uid}: size ({msg_size} bytes) exceeds limit of {MAX_EMAIL_SIZE} bytes."
+                )
+                server.add_flags([uid], [b'\\Seen'])
+                continue
 
-                payload = part.get_payload(decode=True)
-                if not payload:
-                    continue
+            fetch_data = server.fetch([uid], ['BODY.PEEK[]'])
+            data = fetch_data.get(uid, {})
+            raw_msg = data.get(b'BODY[]') if b'BODY[]' in data else data.get(b'RFC822')
+            if raw_msg is None:
+                logging.warning(f"IMAP fetch returned no body for UID {uid}; skipping.")
+                continue
+            if not raw_msg:
+                logging.warning(f"Skipping empty email UID {uid} (0 bytes).")
+                server.add_flags([uid], [b'\\Seen'])
+                continue
+            if len(raw_msg) > MAX_EMAIL_SIZE:
+                logging.warning(
+                    f"Skipping email UID {uid}: fetched size ({len(raw_msg)} bytes) exceeds limit of {MAX_EMAIL_SIZE} bytes."
+                )
+                server.add_flags([uid], [b'\\Seen'])
+                continue
 
-                if len(payload) > MAX_ATTACHMENT_SIZE:
-                    logging.warning(f"Skipping attachment '{filename}': size ({len(payload)} bytes) exceeds limit of {MAX_ATTACHMENT_SIZE} bytes.")
-                    continue
+            msg = email.message_from_bytes(raw_msg, policy=default)
+            subject = msg.get('Subject', '<No Subject>')
+            sender = msg.get('From', '<Unknown Sender>')
+            logging.info(f"Reading message from '{sender}': {subject}")
 
-                has_attachments = True
-                logging.info(f"Found attachment: {filename} ({len(payload)} bytes)")
-                
-                safe_filename = sanitize_filename(filename)
-                temp_filepath = None
+            if not is_sender_allowed(sender):
+                logging.warning(f"Ignoring email from unauthorized sender: {sender} (Subject: {subject})")
+                server.add_flags([uid], [b'\\Seen'])
+                continue
+
+            has_attachments = False
+            interrupted = False
+            for part in msg.iter_attachments():
+                if shutdown_event.is_set():
+                    interrupted = True
+                    break
+                filename = part.get_filename()
+                if filename:
+                    if not is_allowed_file(filename):
+                        logging.warning(f"Skipping attachment '{filename}': file extension not allowed.")
+                        continue
+
+                    payload = part.get_payload(decode=True)
+                    if not payload:
+                        continue
+
+                    if len(payload) > MAX_ATTACHMENT_SIZE:
+                        logging.warning(f"Skipping attachment '{filename}': size ({len(payload)} bytes) exceeds limit of {MAX_ATTACHMENT_SIZE} bytes.")
+                        continue
+
+                    has_attachments = True
+                    logging.info(f"Found attachment: {filename} ({len(payload)} bytes)")
+
+                    safe_filename = sanitize_filename(filename)
+                    temp_filepath = None
+                    try:
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{safe_filename}") as temp_file:
+                            temp_file.write(payload)
+                            temp_filepath = temp_file.name
+
+                        print_file(temp_filepath, filename)
+                    finally:
+                        if temp_filepath:
+                            try:
+                                os.remove(temp_filepath)
+                            except OSError as e:
+                                logging.warning(f"Failed to remove temp file {temp_filepath}: {e}")
+
+            if not interrupted:
+                if not has_attachments:
+                    logging.info(f"No valid printable attachments found in message: {subject}")
+                server.add_flags([uid], [b'\\Seen'])
+        except (OSError, ssl.SSLError, EOFError, TimeoutError, imaplib.IMAP4.error):
+            raise
+        except Exception as e:
+            logging.error(f"Error processing email UID {uid}: {e}")
+            sentry_sdk.capture_exception(e)
+            if raw_msg is not None:
                 try:
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{safe_filename}") as temp_file:
-                        temp_file.write(payload)
-                        temp_filepath = temp_file.name
-                    
-                    print_file(temp_filepath, filename)
-                finally:
-                    if temp_filepath:
-                        try:
-                            os.remove(temp_filepath)
-                        except OSError as e:
-                            logging.warning(f"Failed to remove temp file {temp_filepath}: {e}")
-        
-        if not has_attachments:
-            logging.info(f"No valid printable attachments found in message: {subject}")
+                    server.add_flags([uid], [b'\\Seen'])
+                except Exception:
+                    pass
 
 def main():
     if not all([HOST, USERNAME, PASSWORD]):
@@ -701,7 +1031,6 @@ def main():
                 if uids:
                     set_service_state('up', f'Processing {len(uids)} unread message(s)')
                     process_messages(server, uids)
-                    server.add_flags(uids, [b'\\Seen'])
 
                 if shutdown_event.is_set():
                     break
@@ -721,7 +1050,6 @@ def main():
                             if new_uids:
                                 set_service_state('up', f'Processing {len(new_uids)} new message(s)')
                                 process_messages(server, new_uids)
-                                server.add_flags(new_uids, [b'\\Seen'])
                                 
                         if shutdown_event.is_set():
                             break
@@ -745,10 +1073,7 @@ def main():
             set_service_state('down', f'Error: {str(e)[:50]}')
             logging.error(f"Connection lost or error occurred: {e}")
             logging.info("Reconnecting in 10 seconds...")
-            for _ in range(10):
-                if shutdown_event.is_set():
-                    break
-                time.sleep(1)
+            shutdown_event.wait(timeout=10.0)
 
     logging.info("Email to Print service stopped gracefully.")
 
